@@ -30,6 +30,29 @@ django.jQuery(function ($) {
     },
   );
 
+  // Hide and clear size field when number_of_subnets is 0
+  function toggleSizeField(row) {
+    var numberOfSubnets = $(row).find('input[name$="-number_of_subnets"]'),
+      sizeInput = $(row).find('input[name$="-size"]'),
+      sizeRow = sizeInput.closest(".form-row");
+    if (numberOfSubnets.val() === "0") {
+      sizeInput.val("");
+      sizeRow.hide();
+    } else {
+      sizeRow.show();
+    }
+  }
+  $(".inline-related.dynamic-subnetdivisionrule_set").each(function (index, el) {
+    toggleSizeField(el);
+  });
+  $("#subnetdivisionrule_set-group").on(
+    "input change",
+    'input[name$="-number_of_subnets"]',
+    function (e) {
+      toggleSizeField($(e.target).closest(".inline-related"));
+    },
+  );
+
   // If subnet is not shared, hide organization field from Subnet Division Rule
   function hideOrganizationFieldForNonSharedSubnet() {
     if ($("#id_organization").val() !== "") {

@@ -27,9 +27,11 @@ def update_subnet_division_index(rule_id):
         )
         return
 
-    for index in division_rule.subnetdivisionindex_set.only("keyword").iterator():
+    for index in division_rule.subnetdivisionindex_set.only(
+        "keyword", "subnet_id", "ip_id"
+    ).iterator():
         identifiers = index.keyword.split("_")
-        if index.ip_id is not None:
+        if index.subnet_id is not None and index.ip_id is not None:
             required_identifiers = 2
         else:
             required_identifiers = 1
@@ -96,33 +98,79 @@ def provision_extra_ips(rule_id, old_number_of_ips):
         )
         return
 
-    index_queryset = division_rule.subnetdivisionindex_set.filter(
-        subnet_id__isnull=False,
-        config_id__isnull=False,
-        ip_id__isnull=True,
-    ).select_related("subnet")
-
     starting_ip_id = old_number_of_ips + 1
     ending_ip_id = division_rule.number_of_ips + 1
 
-    for index in index_queryset:
-        subnet = index.subnet
-        for ip_id in range(starting_ip_id, ending_ip_id):
-            ip = IpAddress(
-                subnet_id=subnet.id,
-                ip_address=str(subnet.subnet[ip_id]),
-            )
+    if division_rule.number_of_subnets == 0:
+        from .rule_types.base import BaseSubnetDivisionRuleType
 
-            generated_ips.append(ip)
-            generated_indexes.append(
-                SubnetDivisionIndex(
-                    keyword=f"{division_rule.label}_subnet{subnet.id}_ip{ip_id}",
-                    subnet_id=subnet.id,
-                    ip_id=ip.id,
-                    rule_id=division_rule.id,
-                    config_id=index.config_id,
-                )
+        config_ids = (
+            division_rule.subnetdivisionindex_set.filter(
+                subnet_id__isnull=True,
+                config_id__isnull=False,
+                ip_id__isnull=False,
             )
+            .values_list("config_id", flat=True)
+            .distinct()
+        )
+        extra_allocated_ips = set()
+        extra_count = ending_ip_id - starting_ip_id
+        for config_id in config_ids:
+            available_ips = BaseSubnetDivisionRuleType.get_available_master_subnet_ips(
+                division_rule.master_subnet,
+                extra_count,
+                extra_allocated_ips=extra_allocated_ips,
+            )
+            if len(available_ips) < extra_count:
+                logger.warning(
+                    "Cannot provision extra IP addresses of "
+                    f"{division_rule.master_subnet}"
+                )
+                continue
+            extra_allocated_ips.update(available_ips)
+            for ip_id, ip_addr in zip(
+                range(starting_ip_id, ending_ip_id), available_ips
+            ):
+                ip = IpAddress(
+                    subnet_id=division_rule.master_subnet_id,
+                    ip_address=ip_addr,
+                )
+                ip.full_clean()
+                generated_ips.append(ip)
+                generated_indexes.append(
+                    SubnetDivisionIndex(
+                        keyword=f"{division_rule.label}_ip{ip_id}",
+                        subnet_id=None,
+                        ip_id=ip.id,
+                        rule_id=division_rule.id,
+                        config_id=config_id,
+                    )
+                )
+    else:
+        index_queryset = division_rule.subnetdivisionindex_set.filter(
+            subnet_id__isnull=False,
+            config_id__isnull=False,
+            ip_id__isnull=True,
+        ).select_related("subnet")
+
+        for index in index_queryset:
+            subnet = index.subnet
+            for ip_id in range(starting_ip_id, ending_ip_id):
+                ip = IpAddress(
+                    subnet_id=subnet.id,
+                    ip_address=str(subnet.subnet[ip_id]),
+                )
+
+                generated_ips.append(ip)
+                generated_indexes.append(
+                    SubnetDivisionIndex(
+                        keyword=f"{division_rule.label}_subnet{subnet.id}_ip{ip_id}",
+                        subnet_id=subnet.id,
+                        ip_id=ip.id,
+                        rule_id=division_rule.id,
+                        config_id=index.config_id,
+                    )
+                )
 
     transaction.on_commit(
         lambda: _create_ipaddress_and_subnetdivision_index_objects(

@@ -14,13 +14,16 @@ def get_subnet_division_config_context(config):
             context[entry["keyword"]] = str(entry["subnet__subnet"])
         else:
             context[entry["keyword"]] = str(entry["ip__ip_address"])
-    prefixlen = (
-        config.subnetdivisionindex_set.select_related("rule")
-        .values("rule__label", "rule__size")
-        .first()
-    )
-    if prefixlen:
-        context[f'{prefixlen["rule__label"]}_prefixlen'] = str(prefixlen["rule__size"])
+    for entry in (
+        config.subnetdivisionindex_set.filter(rule__isnull=False)
+        .values("rule__label", "rule__size", "rule__master_subnet__subnet")
+        .distinct()
+    ):
+        size = entry["rule__size"]
+        if size is None and entry["rule__master_subnet__subnet"] is not None:
+            size = entry["rule__master_subnet__subnet"].prefixlen
+        if size is not None:
+            context[f'{entry["rule__label"]}_prefixlen'] = str(size)
     return context
 
 

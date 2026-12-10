@@ -229,6 +229,30 @@ class TestDeviceAdmin(
         )
         self.assertNotContains(response, device2.name)
 
+    def test_subnet_filter_main_subnet_rule(self):
+        device_changelist = reverse(f"admin:{self.config_label}_device_changelist")
+        master_subnet = self._get_master_subnet(subnet="172.16.10.0/24")
+        ip = master_subnet.request_ip()
+        config2 = self._create_config(
+            device=self._create_device(
+                name="device-main", mac_address="00:11:22:33:44:66"
+            )
+        )
+        SubnetDivisionIndex = load_model("subnet_division", "SubnetDivisionIndex")
+        rule = self._get_vpn_subdivision_rule(
+            label="MAIN",
+            master_subnet=master_subnet,
+            number_of_subnets=0,
+            number_of_ips=1,
+            size=None,
+        )
+        SubnetDivisionIndex.objects.create(
+            rule=rule, config=config2, subnet=None, ip=ip, keyword="MAIN_ip1"
+        )
+        response = self.client.get(f"{device_changelist}?subnet={master_subnet.subnet}")
+        self.assertContains(response, config2.device.name)
+        self.assertNotContains(response, self.config.device.name)
+
     def test_subnet_filter_multitenancy(self):
         # Create subnet and device for another organization
         org2 = self._create_org(name="org2")

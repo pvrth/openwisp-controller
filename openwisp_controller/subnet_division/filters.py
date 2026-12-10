@@ -41,6 +41,7 @@ class SubnetFilter(SimpleInputFilter):
             return queryset.filter(
                 Q(**{master_subnet_key: self.value()})
                 | Q(config__subnetdivisionindex__subnet__subnet=self.value())
+                | Q(config__subnetdivisionindex__ip__subnet__subnet=self.value())
             ).distinct()
 
 

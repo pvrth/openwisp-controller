@@ -146,6 +146,12 @@ Important notes for using Subnet Division
 - Provisioned IPs must follow the :ref:`IPAM address usability rules
   <ipam_address_usability>`; rules requesting more usable IPs than a child
   subnet can hold are rejected.
+- Setting **Number of Subnets** to ``0`` assigns IP addresses directly
+  from the master subnet without creating child subnets or a reserved
+  subnet. In this mode, **Size of subnets** is not needed,
+  ``{label}_prefixlen`` uses the master subnet's prefix length, and
+  provisioned IP variables use the ``{label}_ip<N>`` format (for example,
+  ``OW_ip1``).
 - The example provided used the :ref:`VPN subnet division rule
   <vpn_rule>`. Similarly, the :ref:`device subnet division rule
   <device_rule>` can be employed, requiring only :ref:`the creation of a

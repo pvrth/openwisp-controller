@@ -212,7 +212,67 @@ class BaseSubnetDivisionRuleType(object):
             return subnet_obj.subnet
 
     @staticmethod
+    def _notify_out_of_space(config, master_subnet, resource="subnets"):
+        notify.send(
+            sender=config,
+            type="generic_message",
+            target=config.device,
+            action_object=master_subnet,
+            level="error",
+            message=_(
+                f"Failed to provision {resource} for"
+                " [{notification.target}]({notification.target_link})"
+            ),
+            description=_(
+                "The [{notification.action_object}]({notification.action_link})"
+                " subnet has run out of space."
+            ),
+        )
+        logger.warning(f"Cannot create more {resource} of {master_subnet}")
+
+    @staticmethod
+    def get_available_master_subnet_ips(master_subnet, count, extra_allocated_ips=None):
+        allocated_ips = set(
+            IpAddress.objects.filter(
+                subnet_id__in=master_subnet.get_related_subnet_pks()
+            ).values_list("ip_address", flat=True)
+        )
+        if extra_allocated_ips:
+            allocated_ips.update(extra_allocated_ips)
+        child_ranges = sorted(
+            (int(child.subnet.network_address), int(child.subnet.broadcast_address))
+            for child in master_subnet.get_child_subnets().only("subnet").iterator()
+        )
+        start, end = master_subnet._get_usable_address_range()
+        containing_networks = master_subnet._get_containing_networks()
+        address_class = master_subnet.subnet._address_class
+        selected_ips = []
+        range_idx = 0
+        addr_int = start
+        while addr_int <= end and len(selected_ips) < count:
+            while (
+                range_idx < len(child_ranges) and child_ranges[range_idx][1] < addr_int
+            ):
+                range_idx += 1
+            if (
+                range_idx < len(child_ranges)
+                and child_ranges[range_idx][0] <= addr_int <= child_ranges[range_idx][1]
+            ):
+                addr_int = child_ranges[range_idx][1] + 1
+                continue
+            addr = address_class(addr_int)
+            addr_str = str(addr)
+            if addr_str not in allocated_ips and master_subnet._is_ip_usable(
+                addr, containing_networks
+            ):
+                selected_ips.append(addr_str)
+            addr_int += 1
+        return selected_ips
+
+    @staticmethod
     def create_subnets(config, division_rule, generated_indexes):
+        if division_rule.number_of_subnets == 0:
+            return []
         master_subnet = division_rule.master_subnet
         # For host-route networks, keep the first subnet reserved
         # (e.g. 10.0.0.0/32 for 10.0.0.0/24) so whitespace allocation skips it.
@@ -278,22 +338,9 @@ class BaseSubnetDivisionRuleType(object):
                 )
             )
         if len(generated_subnets) < division_rule.number_of_subnets:
-            notify.send(
-                sender=config,
-                type="generic_message",
-                target=config.device,
-                action_object=master_subnet,
-                level="error",
-                message=_(
-                    "Failed to provision subnets for"
-                    " [{notification.target}]({notification.target_link})"
-                ),
-                description=_(
-                    "The [{notification.action_object}]({notification.action_link})"
-                    " subnet has run out of space."
-                ),
+            BaseSubnetDivisionRuleType._notify_out_of_space(
+                config, master_subnet, resource="subnets"
             )
-            logger.warning(f"Cannot create more subnets of {master_subnet}")
         Subnet.objects.bulk_create(generated_subnets)
         return generated_subnets
 
@@ -311,6 +358,33 @@ class BaseSubnetDivisionRuleType(object):
     @staticmethod
     def create_ips(config, division_rule, generated_subnets, generated_indexes):
         generated_ips = []
+        if division_rule.number_of_subnets == 0:
+            available_ips = BaseSubnetDivisionRuleType.get_available_master_subnet_ips(
+                division_rule.master_subnet, division_rule.number_of_ips
+            )
+            if len(available_ips) < division_rule.number_of_ips:
+                BaseSubnetDivisionRuleType._notify_out_of_space(
+                    config, division_rule.master_subnet, resource="IP addresses"
+                )
+                return generated_ips
+            for ip_index, ip_addr in enumerate(available_ips, start=1):
+                ip_obj = IpAddress(
+                    subnet_id=division_rule.master_subnet_id,
+                    ip_address=ip_addr,
+                )
+                ip_obj.full_clean()
+                generated_ips.append(ip_obj)
+                generated_indexes.append(
+                    SubnetDivisionIndex(
+                        keyword=f"{division_rule.label}_ip{ip_index}",
+                        subnet_id=None,
+                        ip_id=ip_obj.id,
+                        rule_id=division_rule.id,
+                        config=config,
+                    )
+                )
+            IpAddress.objects.bulk_create(generated_ips)
+            return generated_ips
         for subnet_obj in generated_subnets:
             # generate IPs and indexes accordingly
             ip_indexes = BaseSubnetDivisionRuleType.get_ip_indexes(
@@ -337,13 +411,28 @@ class BaseSubnetDivisionRuleType(object):
         IpAddress.objects.bulk_create(generated_ips)
         return generated_ips
 
+    @staticmethod
+    def _delete_provisioned_resources(index_queryset):
+        # Deleting related subnets automatically deletes related IpAddress
+        # and SubnetDivisionIndex objects.
+        subnet_ids = list(
+            index_queryset.filter(subnet_id__isnull=False).values_list(
+                "subnet_id", flat=True
+            )
+        )
+        ip_ids = list(
+            index_queryset.filter(
+                subnet_id__isnull=True, ip_id__isnull=False
+            ).values_list("ip_id", flat=True)
+        )
+        if subnet_ids:
+            Subnet.objects.filter(id__in=subnet_ids).delete()
+        if ip_ids:
+            IpAddress.objects.filter(id__in=ip_ids).delete()
+
     @classmethod
     def destroy_provisioned_subnets_ips(cls, instance, **kwargs):
-        # Deleting related subnets automatically deletes related IpAddress
-        # and SubnetDivisionIndex objects
         config = cls.get_config(instance)
         rule_type = f"{cls.__module__}.{cls.__name__}"
-        subnet_ids = config.subnetdivisionindex_set.filter(
-            rule__type=rule_type
-        ).values_list("subnet_id")
-        Subnet.objects.filter(id__in=subnet_ids).delete()
+        index_qs = config.subnetdivisionindex_set.filter(rule__type=rule_type)
+        cls._delete_provisioned_resources(index_qs)

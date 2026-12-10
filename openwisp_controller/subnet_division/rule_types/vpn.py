@@ -59,11 +59,9 @@ class VpnSubnetDivisionRuleType(BaseSubnetDivisionRuleType):
 
     @classmethod
     def destroy_provisioned_subnets_ips(cls, instance, **kwargs):
-        # Deleting related subnets automatically deletes related IpAddress
-        # and SubnetDivisionIndex objects
         config = cls.get_config(instance)
         rule_type = f"{cls.__module__}.{cls.__name__}"
-        subnet_ids = config.subnetdivisionindex_set.filter(
+        index_qs = config.subnetdivisionindex_set.filter(
             rule__master_subnet_id=instance.vpn.subnet_id, rule__type=rule_type
-        ).values_list("subnet_id")
-        Subnet.objects.filter(id__in=subnet_ids).delete()
+        )
+        cls._delete_provisioned_resources(index_qs)

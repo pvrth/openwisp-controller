@@ -76,15 +76,21 @@ class Migration(migrations.Migration):
                 (
                     "number_of_subnets",
                     models.PositiveSmallIntegerField(
-                        help_text="Indicates how many subnets will be created",
+                        help_text=(
+                            "Indicates how many subnets will be created. "
+                            "Set to 0 to assign IP addresses directly from "
+                            "the master subnet."
+                        ),
                         verbose_name="Number of Subnets",
-                        validators=[django.core.validators.MinValueValidator(1)],
+                        validators=[django.core.validators.MinValueValidator(0)],
                     ),
                 ),
                 (
                     "size",
                     models.PositiveSmallIntegerField(
+                        blank=True,
                         help_text="Indicates the size of each created subnet",
+                        null=True,
                         verbose_name="Size of subnets",
                     ),
                 ),

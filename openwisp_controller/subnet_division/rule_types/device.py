@@ -35,12 +35,9 @@ class DeviceSubnetDivisionRuleType(BaseSubnetDivisionRuleType):
     def should_create_subnets_ips(cls, instance, **kwargs):
         return kwargs.get("created", False)
 
-    @staticmethod
-    def destroy_provisioned_subnets_ips(instance, **kwargs):
-        # Deleting related subnets automatically deletes related IpAddress
-        # and SubnetDivisionIndex objects
-        subnet_ids = instance.subnetdivisionindex_set.values_list("subnet_id")
-        Subnet.objects.filter(id__in=subnet_ids).delete()
+    @classmethod
+    def destroy_provisioned_subnets_ips(cls, instance, **kwargs):
+        cls._delete_provisioned_resources(instance.subnetdivisionindex_set)
 
     @classmethod
     def provision_for_existing_objects(cls, rule_obj):

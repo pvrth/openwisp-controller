@@ -159,19 +159,37 @@ class TestSubnetDivisionRule(
                 context_manager.exception.message_dict, expected_message_dict
             )
 
-        with self.subTest("Test rule does not provision any subnet"):
+        with self.subTest("Test rule with number_of_subnets=0 clears size"):
             options = default_options.copy()
             options["number_of_subnets"] = 0
             rule = SubnetDivisionRule(**options)
+            rule.full_clean()
+            self.assertIsNone(rule.size)
+
+        with self.subTest("Test size required when number_of_subnets > 0"):
+            options = default_options.copy()
+            options["size"] = None
+            rule = SubnetDivisionRule(**options)
             with self.assertRaises(ValidationError) as context_manager:
                 rule.full_clean()
-            expected_message_dict = {
-                "number_of_subnets": [
-                    "Ensure this value is greater than or equal to 1."
-                ]
-            }
             self.assertDictEqual(
-                context_manager.exception.message_dict, expected_message_dict
+                context_manager.exception.message_dict,
+                {"size": ["This field is required."]},
+            )
+
+        with self.subTest("Test master_subnet cannot accommodate number_of_ips"):
+            small_subnet = self._get_master_subnet(subnet="172.16.0.0/29")
+            options = default_options.copy()
+            options["master_subnet"] = small_subnet
+            options["number_of_subnets"] = 0
+            options["size"] = None
+            options["number_of_ips"] = 7
+            rule = SubnetDivisionRule(**options)
+            with self.assertRaises(ValidationError) as context_manager:
+                rule.full_clean()
+            self.assertDictEqual(
+                context_manager.exception.message_dict,
+                {"number_of_ips": ["Master subnet cannot accommodate 7 IP Addresses."]},
             )
 
         with self.subTest("Test rule does not provision any IP"):
@@ -1145,6 +1163,139 @@ class TestSubnetDivisionRule(
             "Invalid master subnet.",
             e.message_dict.get("master_subnet", []),
         )
+
+    def test_main_subnet_rule_vpn(self):
+        rule = self._get_vpn_subdivision_rule(
+            number_of_subnets=0, number_of_ips=2, size=None
+        )
+        child_subnets = Subnet.objects.filter(master_subnet_id=self.master_subnet.id)
+        self.assertEqual(child_subnets.count(), 0)
+
+        self.config.templates.add(self.template)
+        self.assertEqual(child_subnets.count(), 0)
+        self.assertEqual(self.ip_query.count(), 2)
+        self.assertEqual(
+            set(self.ip_query.values_list("ip_address", flat=True)),
+            {"10.0.0.2", "10.0.0.3"},
+        )
+        vpn_client = self.config.vpnclient_set.first()
+        self.assertEqual(vpn_client.ip.ip_address, "10.0.0.2")
+
+        context = get_subnet_division_config_context(self.config)
+        self.assertEqual(context[f"{rule.label}_prefixlen"], "16")
+        self.assertEqual(context[f"{rule.label}_ip1"], "10.0.0.2")
+        self.assertEqual(context[f"{rule.label}_ip2"], "10.0.0.3")
+        self.assertNotIn(f"{rule.label}_subnet1", context)
+
+        self.config.templates.remove(self.template)
+        self.assertEqual(self.ip_query.count(), 0)
+        self.assertTrue(Subnet.objects.filter(pk=self.master_subnet.pk).exists())
+        self.assertTrue(IpAddress.objects.filter(pk=self.vpn_server.ip_id).exists())
+
+    def test_main_subnet_rule_device_update_and_delete(self):
+        rule = self._get_device_subdivision_rule(
+            label="LAN_MAIN", number_of_subnets=0, number_of_ips=2, size=None
+        )
+        self.assertEqual(
+            Subnet.objects.filter(master_subnet_id=self.master_subnet.id).count(), 0
+        )
+        self.assertEqual(self.ip_query.count(), 2)
+        self.assertEqual(
+            set(self.config.subnetdivisionindex_set.values_list("keyword", flat=True)),
+            {"LAN_MAIN_ip1", "LAN_MAIN_ip2"},
+        )
+
+        # Rename label (with underscore) and increase number_of_ips
+        rule.label = "NEW_MAIN"
+        rule.save()
+        self.assertEqual(
+            set(self.config.subnetdivisionindex_set.values_list("keyword", flat=True)),
+            {"NEW_MAIN_ip1", "NEW_MAIN_ip2"},
+        )
+        rule.number_of_ips = 3
+        rule.save()
+        self.assertEqual(self.ip_query.count(), 3)
+        self.assertEqual(
+            set(self.config.subnetdivisionindex_set.values_list("keyword", flat=True)),
+            {"NEW_MAIN_ip1", "NEW_MAIN_ip2", "NEW_MAIN_ip3"},
+        )
+
+        # Deleting the rule deletes provisioned IPs but preserves master_subnet
+        rule.delete()
+        self.assertEqual(self.ip_query.count(), 0)
+        self.assertEqual(SubnetDivisionIndex.objects.count(), 0)
+        self.assertTrue(Subnet.objects.filter(pk=self.master_subnet.pk).exists())
+
+    @patch("openwisp_controller.subnet_division.rule_types.base.logger.warning")
+    def test_main_subnet_rule_skips_child_subnets_and_handles_exhaustion(
+        self, mocked_logger
+    ):
+        small_master = self._get_master_subnet(subnet="172.16.1.0/29")
+        self._create_subnet(
+            name="child",
+            subnet="172.16.1.0/30",
+            master_subnet=small_master,
+            organization=self.org,
+        )
+        self._get_admin()
+        self.vpn_server.ip.delete()
+        self.vpn_server.ip = None
+        self.vpn_server.subnet = small_master
+        self.vpn_server.save()
+
+        self._get_vpn_subdivision_rule(
+            master_subnet=small_master,
+            number_of_subnets=0,
+            number_of_ips=2,
+            size=None,
+        )
+        self.config.templates.add(self.template)
+        self.assertEqual(
+            set(
+                small_master.ipaddress_set.exclude(
+                    pk=self.vpn_server.ip_id
+                ).values_list("ip_address", flat=True)
+            ),
+            {"172.16.1.4", "172.16.1.5"},
+        )
+
+        # Only 172.16.1.6 remains usable, so requesting 2 IPs must fail cleanly
+        config2 = self._create_config(
+            device=self._create_device(name="dev2", mac_address="00:11:22:33:44:77")
+        )
+        config2.templates.add(self.template)
+        mocked_logger.assert_called_with(
+            f"Cannot create more IP addresses of {small_master}"
+        )
+        self.assertFalse(config2.subnetdivisionindex_set.exists())
+        self.assertEqual(
+            small_master.ipaddress_set.exclude(pk=self.vpn_server.ip_id).count(), 2
+        )
+        self.assertTrue(Notification.objects.filter(level="error").exists())
+
+    def test_main_subnet_rule_ipv6(self):
+        master_ipv6 = self._get_master_subnet(subnet="fd12:3456:7890::/64")
+        self.vpn_server.ip.delete()
+        self.vpn_server.ip = None
+        self.vpn_server.subnet = master_ipv6
+        self.vpn_server.save()
+        rule = self._get_vpn_subdivision_rule(
+            master_subnet=master_ipv6,
+            number_of_subnets=0,
+            number_of_ips=2,
+            size=None,
+        )
+        self.config.templates.add(self.template)
+        self.assertEqual(
+            set(
+                master_ipv6.ipaddress_set.exclude(pk=self.vpn_server.ip_id).values_list(
+                    "ip_address", flat=True
+                )
+            ),
+            {"fd12:3456:7890::2", "fd12:3456:7890::3"},
+        )
+        context = get_subnet_division_config_context(self.config)
+        self.assertEqual(context[f"{rule.label}_prefixlen"], "64")
 
 
 class TestOpenVPNSubnetDivisionRule(

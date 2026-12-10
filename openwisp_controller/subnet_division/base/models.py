@@ -35,12 +35,17 @@ class AbstractSubnetDivisionRule(TimeStampedEditableModel, OrgMixin):
     )
     number_of_subnets = models.PositiveSmallIntegerField(
         verbose_name=_("Number of Subnets"),
-        help_text=_("Indicates how many subnets will be created"),
-        validators=[MinValueValidator(1)],
+        help_text=_(
+            "Indicates how many subnets will be created. "
+            "Set to 0 to assign IP addresses directly from the master subnet."
+        ),
+        validators=[MinValueValidator(0)],
     )
     size = models.PositiveSmallIntegerField(
         verbose_name=_("Size of subnets"),
         help_text=_("Indicates the size of each created subnet"),
+        null=True,
+        blank=True,
     )
     number_of_ips = models.PositiveSmallIntegerField(
         verbose_name=_("Number of IPs"),
@@ -109,36 +114,40 @@ class AbstractSubnetDivisionRule(TimeStampedEditableModel, OrgMixin):
 
     def _validate_master_subnet_consistency(self):
         master_subnet = self.master_subnet.subnet
-        # Try to generate subnets and validate size
-        try:
-            next(master_subnet.subnets(new_prefix=self.size))
-        # if size is not consistent, raise error
-        except ValueError:
-            raise ValidationError(
-                {
-                    "size": _(
-                        "Master subnet cannot accommodate subnets of size /{0}".format(
-                            self.size
+        if self.number_of_subnets == 0:
+            self.size = None
+        else:
+            if self.size is None:
+                raise ValidationError({"size": _("This field is required.")})
+            # Try to generate subnets and validate size
+            try:
+                next(master_subnet.subnets(new_prefix=self.size))
+            # if size is not consistent, raise error
+            except ValueError:
+                raise ValidationError(
+                    {
+                        "size": _(
+                            "Master subnet cannot accommodate subnets "
+                            "of size /{0}".format(self.size)
                         )
-                    )
-                }
-            )
-        # Ensure that master subnet can accommodate
-        # the required number of generated subnets
-        available = 2 ** (self.size - master_subnet.prefixlen)
-        # Account for the reserved subnet
-        available -= 1
-        if self.number_of_subnets >= available:
-            raise ValidationError(
-                {
-                    "number_of_subnets": _(
-                        "The master subnet is too small to accommodate the "
-                        'requested "number of subnets" plus the reserved '
-                        "subnet, please increase the size of the master "
-                        'subnet or decrease the "size of subnets" field.'
-                    )
-                }
-            )
+                    }
+                )
+            # Ensure that master subnet can accommodate
+            # the required number of generated subnets
+            available = 2 ** (self.size - master_subnet.prefixlen)
+            # Account for the reserved subnet
+            available -= 1
+            if self.number_of_subnets >= available:
+                raise ValidationError(
+                    {
+                        "number_of_subnets": _(
+                            "The master subnet is too small to accommodate the "
+                            'requested "number of subnets" plus the reserved '
+                            "subnet, please increase the size of the master "
+                            'subnet or decrease the "size of subnets" field.'
+                        )
+                    }
+                )
         # Validate organization of master subnet
         if (
             self.master_subnet.organization is not None
@@ -151,6 +160,19 @@ class AbstractSubnetDivisionRule(TimeStampedEditableModel, OrgMixin):
     def _validate_ip_address_consistency(self):
         if not self.number_of_ips:
             # The field validator rejects missing or zero counts.
+            return
+        if self.number_of_subnets == 0:
+            start, end = self.master_subnet._get_usable_address_range()
+            usable_count = max(end - start + 1, 0)
+            if self.number_of_ips > usable_count:
+                raise ValidationError(
+                    {
+                        "number_of_ips": _(
+                            f"Master subnet cannot accommodate "
+                            f"{self.number_of_ips} IP Addresses."
+                        )
+                    }
+                )
             return
         Subnet = swapper.load_model("openwisp_ipam", "Subnet")
         # Validate capacity independently of occupied ranges and parent endpoints.
@@ -226,16 +248,24 @@ class AbstractSubnetDivisionRule(TimeStampedEditableModel, OrgMixin):
     def delete_provisioned_subnets(self):
         # Deleting an object of SubnetDivisionRule will set the rule field
         # of related SubnetDivisionIndex to "None" due to "on_delete=SET_NULL".
-        # These indexes are used delete subnets that were provisioned by the
+        # These indexes are used to delete subnets and IPs provisioned by the
         # deleted rule. Deleting a Subnet object will automatically delete
         # related IpAddress objects.
         Subnet = swapper.load_model("openwisp_ipam", "Subnet")
+        IpAddress = swapper.load_model("openwisp_ipam", "IpAddress")
         SubnetDivisionIndex = swapper.load_model(
             "subnet_division", "SubnetDivisionIndex"
         )
 
         Subnet.objects.filter(
-            id__in=SubnetDivisionIndex.objects.filter(rule_id=None).values("subnet_id")
+            id__in=SubnetDivisionIndex.objects.filter(
+                rule_id=None, subnet_id__isnull=False
+            ).values("subnet_id")
+        ).delete()
+        IpAddress.objects.filter(
+            id__in=SubnetDivisionIndex.objects.filter(
+                rule_id=None, subnet_id__isnull=True, ip_id__isnull=False
+            ).values("ip_id")
         ).delete()
 
     @classmethod
